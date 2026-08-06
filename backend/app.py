@@ -1,6 +1,8 @@
 from flask import Flask, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
 import os
+import re
+import logging
 from collections import Counter, defaultdict
 from datetime import datetime
 
@@ -22,13 +24,25 @@ def parse_date(date_string):
             continue
     raise ValueError(f'no valid date format found for {date_string}')
 
+def _safe_int_for_sorting(token):
+    """Convert token to int safely; return inf if non-numeric to sort at end."""
+    try:
+        return int(token)
+    except Exception:
+        return float('inf')
+
 app = Flask(__name__)
 
 # --- Database Configuration ---
 basedir = os.path.abspath(os.path.dirname(__file__))
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'lottery.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {"connect_args": {"check_same_thread": False}}
 db = SQLAlchemy(app)
+
+# Configure logging
+logging.basicConfig(level=logging.WARNING)
+app.logger.setLevel(logging.WARNING)
 
 # --- Database Model ---
 class LotteryEntry(db.Model):
@@ -58,7 +72,7 @@ def get_entries():
             sorted_entries = sorted(entries, key=lambda e: parse_date(e.draw_date), reverse=True)
         except (ValueError, TypeError):
             # Fallback to no sorting if dates are malformed, but log the issue
-            print("Warning: Could not sort entries by date due to formatting issues.")
+            app.logger.warning("Could not sort entries by date due to formatting issues.")
             sorted_entries = entries
 
         entries_list = [
@@ -96,15 +110,24 @@ def get_predictions():
             pb_scores = defaultdict(float)
 
             for entry in game_entries:
-                entry_date = parse_date(entry.draw_date)
-                if not entry_date:
-                    continue # Skip if date parsing fails
+                try:
+                    entry_date = parse_date(entry.draw_date)
+                except Exception:
+                    app.logger.warning("Skipping entry id %s due to invalid draw_date: %s", 
+                                      getattr(entry, 'id', '<unknown>'), entry.draw_date)
+                    continue
+
+                # Only count past or today's entries
+                delta_days = (today - entry_date).days
+                if delta_days < 0:
+                    # future-dated entry: skip
+                    continue
 
                 # Define weights
                 score = 1.0  # 1. Base score for any appearance
-                if (today - entry_date).days <= 365:
+                if delta_days <= 365:
                     score += 1.5  # 2. Bonus for appearing in the last year
-                if entry_date.month == today.month:
+                if entry_date.year == today.year and entry_date.month == today.month:
                     score += 2.0  # 3. Highest bonus for appearing in the current month
 
                 # Apply score to winning numbers and PB
@@ -140,7 +163,7 @@ def get_predictions():
 
             # 4. Get top 5 by final score, then sort those 5 by number
             top_5_by_score = sorted(final_scores.items(), key=lambda item: item[1], reverse=True)[:5]
-            top_5_sorted_by_num = sorted(top_5_by_score, key=lambda item: int(item[0]))
+            top_5_sorted_by_num = sorted(top_5_by_score, key=lambda item: _safe_int_for_sorting(item[0]))
 
             top_1_pb = sorted(pb_scores.items(), key=lambda item: item[1], reverse=True)[:1]
 
@@ -155,14 +178,23 @@ def get_predictions():
             pb_scores_combined = defaultdict(float)
 
             for entry in entries: # Use all entries
-                entry_date = parse_date(entry.draw_date)
-                if not entry_date:
+                try:
+                    entry_date = parse_date(entry.draw_date)
+                except Exception:
+                    app.logger.warning("Skipping entry id %s due to invalid draw_date: %s", 
+                                      getattr(entry, 'id', '<unknown>'), entry.draw_date)
+                    continue
+
+                # Only count past or today's entries
+                delta_days = (today - entry_date).days
+                if delta_days < 0:
+                    # future-dated entry: skip
                     continue
                 
                 score = 1.0
-                if (today - entry_date).days <= 365:
+                if delta_days <= 365:
                     score += 1.5 # Yearly bonus
-                if entry_date.month == today.month and entry_date.year == today.year:
+                if entry_date.year == today.year and entry_date.month == today.month:
                     score += 2.0 # Monthly bonus
 
                 for num in entry.winning_numbers.split():
@@ -186,7 +218,7 @@ def get_predictions():
                 final_scores_combined[num] = base_score + combo_scores[num]
 
             top_5_by_score = sorted(final_scores_combined.items(), key=lambda item: item[1], reverse=True)[:5]
-            top_5_sorted_by_num = sorted(top_5_by_score, key=lambda item: int(item[0]))
+            top_5_sorted_by_num = sorted(top_5_by_score, key=lambda item: _safe_int_for_sorting(item[0]))
             top_1_pb_combined = sorted(pb_scores_combined.items(), key=lambda item: item[1], reverse=True)[:1]
 
             predictions['Combined Games'] = {
@@ -211,8 +243,15 @@ def add_entry():
         return jsonify({'error': 'Missing required fields'}), 400
 
     try:
-        # Join winning numbers into a space-separated string
-        winning_numbers_str = ' '.join(map(str, data['winning_numbers']))
+        # Normalize and validate winning_numbers
+        wn = data['winning_numbers']
+        if isinstance(wn, list):
+            winning_numbers_str = ' '.join(map(str, wn))
+        elif isinstance(wn, str):
+            # Support "1 2 3" or "1,2,3" formats
+            winning_numbers_str = ' '.join([t for t in re.split(r'[\s,;]+', wn.strip()) if t])
+        else:
+            return jsonify({'error': 'winning_numbers must be a list or a delimited string'}), 400
 
         new_entry = LotteryEntry(
             draw_date=data['draw_date'],
@@ -238,7 +277,15 @@ def update_entry(entry_id):
     try:
         entry.draw_date = data.get('draw_date', entry.draw_date)
         if 'winning_numbers' in data:
-            entry.winning_numbers = ' '.join(map(str, data['winning_numbers']))
+            # Normalize and validate winning_numbers
+            wn = data['winning_numbers']
+            if isinstance(wn, list):
+                entry.winning_numbers = ' '.join(map(str, wn))
+            elif isinstance(wn, str):
+                # Support "1 2 3" or "1,2,3" formats
+                entry.winning_numbers = ' '.join([t for t in re.split(r'[\s,;]+', wn.strip()) if t])
+            else:
+                return jsonify({'error': 'winning_numbers must be a list or a delimited string'}), 400
         entry.pb = str(data.get('pb', entry.pb))
         if 'game' in data:
             entry.game = data['game'].upper() # Convert to uppercase
@@ -264,4 +311,6 @@ def delete_entry(entry_id):
 if __name__ == '__main__':
     with app.app_context():
         db.create_all() # Create database tables if they don't exist
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    debug = os.environ.get('FLASK_DEBUG', '0').lower() in ('1', 'true', 'yes')
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=debug)

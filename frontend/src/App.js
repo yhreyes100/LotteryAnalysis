@@ -133,12 +133,21 @@ function App() {
         const method = editingEntryId ? 'PUT' : 'POST';
 
         try {
+            // Fix timezone issue: HTML date input returns YYYY-MM-DD in local time
+            // We need to ensure the date is sent exactly as entered (no timezone conversion)
+            const entryData = { ...newEntry };
+            if (entryData.draw_date) {
+                // Ensure the date is in YYYY-MM-DD format without timezone conversion
+                const dateParts = entryData.draw_date.split('T')[0]; // Remove time if present
+                entryData.draw_date = dateParts;
+            }
+
             const response = await fetch(url, {
                 method: method,
                 headers: {
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify(newEntry),
+                body: JSON.stringify(entryData),
             });
             const data = await response.json();
             if (response.ok) {
@@ -148,6 +157,8 @@ function App() {
                 handleCancelEdit();
                 // Refresh history view
                 getEntries();
+                // Refresh predictions
+                fetchPredictions();
             } else {
                 setMessage(data.error || 'An unknown error occurred.');
                 setIsError(true);

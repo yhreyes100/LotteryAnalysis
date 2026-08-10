@@ -1,0 +1,45 @@
+# Backend
+backend/lottery.db
+backend/__pycache__
+backend/*.pyc
+backend/.pytest_cache
+backend/.venv
+backend/venv
+
+# Frontend
+frontend/node_modules
+frontend/build
+frontend/.env.local
+frontend/.env.development.local
+frontend/.env.test.local
+frontend/.env.production.local
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+*~
+.DS_Store
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+dist/
+build/
+*.egg-info/
+.pytest_cache
+.coverage
+htmlcov/
+
+# Environment
+.env
+.env.local
